@@ -16,10 +16,12 @@ export type ChatErrorCode =
   | "CONFIG"
   | "UNKNOWN";
 
+/** Token counts from Claude's usage, for the server log. `input` excludes the cache reads and writes. */
 export interface ChatUsage {
   input: number;
+  cacheRead: number;
+  cacheWrite: number;
   output: number;
-  thoughts: number;
 }
 
 /**
@@ -44,8 +46,9 @@ export interface ChatErrorBody {
   message: string;
   retryable: boolean;
   /**
-   * How long until a retry can succeed, for the three limit codes
-   * (RATE_LIMITED, UPSTREAM_RATE_LIMITED, UPSTREAM_QUOTA_EXHAUSTED). Relative
+   * How long until a retry can succeed, for the two rate-limit codes
+   * (RATE_LIMITED, UPSTREAM_RATE_LIMITED). UPSTREAM_QUOTA_EXHAUSTED (the spend
+   * limit or credit is used up) has no known end, so it carries none. Relative
    * rather than a timestamp, so a visitor's skewed clock cannot distort it.
    */
   retryAfterMs?: number;

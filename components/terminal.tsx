@@ -162,7 +162,7 @@ function TerminalContent(): React.ReactNode {
   const requestGenRef = useRef(0)
   // Date.now() collides when two entries commit in the same millisecond.
   const messageKeyRef = useRef(0)
-  // Set when a free-tier limit is hit. Until it passes, a new question gets the
+  // Set when a rate limit is hit. Until it passes, a new question gets the
   // countdown again straight away instead of a round trip that can only fail.
   const chatPausedRef = useRef<{ until: number; kind: QuotaKind } | null>(null)
   const terminalRef = useRef<HTMLDivElement>(null)

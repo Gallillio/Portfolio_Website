@@ -4,14 +4,14 @@ import React, { useEffect, useState } from "react"
 import type { ChatErrorCode } from "@/lib/ai/protocol"
 
 /**
- * per-minute and per-day are Google's free-tier caps, shared by every visitor;
- * visitor is our own per-IP limiter in lib/ai/rate-limit.ts.
+ * busy is Anthropic's rate limit, shared by every visitor; visitor is our own
+ * per-IP limiter in lib/ai/rate-limit.ts. A used-up spend limit has no known
+ * end, so it gets a plain message (lib/ai/messages.ts), not a countdown.
  */
-export type QuotaKind = "per-minute" | "per-day" | "visitor"
+export type QuotaKind = "busy" | "visitor"
 
 const KIND_BY_CODE: Partial<Record<ChatErrorCode, QuotaKind>> = {
-  UPSTREAM_RATE_LIMITED: "per-minute",
-  UPSTREAM_QUOTA_EXHAUSTED: "per-day",
+  UPSTREAM_RATE_LIMITED: "busy",
   RATE_LIMITED: "visitor",
 }
 
@@ -38,19 +38,12 @@ function spokenWait(ms: number): string {
 
 /** `wait` is the sentence holding the countdown; it is dropped once the wait is over. */
 const COPY: Record<QuotaKind, { reason: string; wait: [string, string]; tail?: string }> = {
-  "per-minute": {
-    reason:
-      "Sorry, this chat runs on Google's free Gemini API, which only allows a few messages per minute across everyone visiting the site, and that limit has just been reached.",
+  busy: {
+    reason: "Sorry, the chat is getting more questions than it can answer right now.",
     wait: ["It'll be back in ", "."],
   },
-  "per-day": {
-    reason:
-      "Sorry, this chat runs on Google's free Gemini API, and today's message allowance has been used up.",
-    wait: ["It resets at midnight Pacific time, in ", "."],
-    tail: "The rest of the site works as usual: try 'projects', 'experience' or 'about'.",
-  },
   visitor: {
-    reason: "You're sending messages faster than this free chat allows.",
+    reason: "You're sending messages faster than this chat allows.",
     wait: ["You can send the next one in ", "."],
   },
 }
@@ -66,7 +59,7 @@ interface ChatQuotaNoticeProps {
 }
 
 /**
- * Shown instead of an answer when a free-tier limit is reached. It is committed
+ * Shown instead of an answer when a rate limit is reached. It is committed
  * into the transcript like ChatFollowUps, so it keeps ticking after it lands.
  *
  * The remaining time is derived from Date.now() on every tick rather than

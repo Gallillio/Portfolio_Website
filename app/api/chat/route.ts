@@ -1,25 +1,15 @@
-// Streaming chat endpoint. Replaces pages/api/gemini.ts, which returned a
-// generic `{ error: 'Failed to generate response' }` for every possible cause —
-// quota, overload, bad payload, genuine bug — making the intermittent failures
-// impossible to diagnose from the browser.
+// Streaming chat endpoint, answered by Claude (lib/ai/claude.ts).
 //
 // Everything above the `return new Response(...)` line carries a real HTTP
 // status code and a specific message. Only failures after the first upstream
 // byte are reported in-band, because a flushed 200 header cannot be revoked.
 
+import type Anthropic from "@anthropic-ai/sdk";
 import type { ChatMessage } from "@/lib/types";
 import type { ChatErrorBody, ChatErrorCode, ChatStreamFrame, ChatUsage } from "@/lib/ai/protocol";
-import { encodeSSE, parseSSE } from "@/lib/ai/sse";
+import { encodeSSE } from "@/lib/ai/sse";
 import { checkRateLimit, clientKey } from "@/lib/ai/rate-limit";
-import {
-  buildPayload,
-  fetchGeminiStream,
-  FirstByteTimeoutError,
-  promptTextChars,
-  systemTextChars,
-  UpstreamError,
-} from "@/lib/ai/gemini";
-import { admit, noteUpstream429, release, settle, unattribute, type QuotaScope } from "@/lib/ai/quota";
+import { buildParams, classifyUpstreamError, openClaudeStream } from "@/lib/ai/claude";
 import { MAX_HISTORY_TURNS, MAX_MESSAGE_CHARS, MAX_TOTAL_HISTORY_CHARS } from "@/lib/ai/config";
 
 export const runtime = "nodejs";
@@ -55,25 +45,6 @@ function errorResponse(
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (opts.retryAfterMs) headers["Retry-After"] = String(Math.ceil(opts.retryAfterMs / 1000));
   return new Response(JSON.stringify(body), { status, headers });
-}
-
-/** The free-tier cap is reached, whether Google said so or our own ledger did. */
-function quotaResponse(scope: QuotaScope, retryAfterMs: number, detail?: string): Response {
-  if (scope === "per-day") {
-    return errorResponse(
-      429,
-      "UPSTREAM_QUOTA_EXHAUSTED",
-      "The daily AI quota has been used up. It resets at midnight Pacific.",
-      // Not retryable in any useful sense: the cap will not clear for hours.
-      { retryable: false, detail, retryAfterMs }
-    );
-  }
-  return errorResponse(
-    429,
-    "UPSTREAM_RATE_LIMITED",
-    "The AI service hit its per-minute limit.",
-    { retryable: true, detail, retryAfterMs }
-  );
 }
 
 interface ValidBody {
@@ -127,30 +98,10 @@ function validate(raw: unknown): ValidBody | string {
   return { message: trimmed, conversationHistory: history.reverse() };
 }
 
-interface GeminiPart {
-  text?: string;
-  thought?: boolean;
-}
+type ClaudeStream = Awaited<ReturnType<typeof openClaudeStream>>;
 
-interface GeminiChunk {
-  candidates?: {
-    content?: { parts?: GeminiPart[] };
-    finishReason?: string;
-  }[];
-  usageMetadata?: {
-    promptTokenCount?: number;
-    candidatesTokenCount?: number;
-    thoughtsTokenCount?: number;
-  };
-}
-
-/** Transform Google's SSE stream into our own frame protocol. */
-function toClientStream(
-  upstream: ReadableStream<Uint8Array>,
-  requestId: string,
-  onUsage: (usage: ChatUsage) => void,
-  onCancel: () => void
-): ReadableStream<Uint8Array> {
+/** Turn Claude's event stream into our own frame protocol. */
+function toClientStream(upstream: ClaudeStream, requestId: string): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   // Set when the visitor goes away. Enqueueing after that throws, so every
   // write checks it, and the upstream read is aborted rather than left running.
@@ -159,12 +110,12 @@ function toClientStream(
   return new ReadableStream<Uint8Array>({
     cancel() {
       closed = true;
-      onCancel();
+      upstream.controller.abort();
     },
     async start(controller) {
       let sawText = false;
-      let finishReason: string | undefined;
-      let usage: ChatUsage | undefined;
+      let stopReason: string | undefined;
+      const usage: ChatUsage = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
       let stallTimer: ReturnType<typeof setTimeout> | undefined;
       let stalled = false;
 
@@ -177,59 +128,44 @@ function toClientStream(
         }
       };
 
+      // A stalled stream is aborted, not just flagged: a read that never
+      // returns would otherwise never reach a check of the flag.
       const resetStall = () => {
         if (stallTimer) clearTimeout(stallTimer);
         stallTimer = setTimeout(() => {
           stalled = true;
+          upstream.controller.abort();
         }, STALL_TIMEOUT_MS);
+      };
+
+      const readUsage = (u: Partial<Anthropic.MessageDeltaUsage> | Anthropic.Usage) => {
+        if (typeof u.input_tokens === "number") usage.input = u.input_tokens;
+        if (typeof u.cache_read_input_tokens === "number") usage.cacheRead = u.cache_read_input_tokens;
+        if (typeof u.cache_creation_input_tokens === "number") usage.cacheWrite = u.cache_creation_input_tokens;
+        if (typeof u.output_tokens === "number") usage.output = u.output_tokens;
       };
 
       try {
         resetStall();
 
-        for await (const payload of parseSSE(upstream)) {
-          if (stalled || closed) break;
+        for await (const event of upstream) {
+          if (closed) break;
 
-          let chunk: GeminiChunk;
-          try {
-            chunk = JSON.parse(payload) as GeminiChunk;
-          } catch {
-            continue; // A malformed frame is not worth killing the stream over.
-          }
-
-          const candidate = chunk.candidates?.[0];
-          if (candidate?.finishReason) finishReason = candidate.finishReason;
-
-          if (chunk.usageMetadata) {
-            usage = {
-              input: chunk.usageMetadata.promptTokenCount ?? 0,
-              output: chunk.usageMetadata.candidatesTokenCount ?? 0,
-              thoughts: chunk.usageMetadata.thoughtsTokenCount ?? 0,
-            };
-          }
-
-          // Thinking models emit reasoning as parts flagged thought:true.
-          // Same rule the old lib/gemini-response.ts applied to buffered responses.
-          const text = (candidate?.content?.parts ?? [])
-            .filter((p) => p?.text && !p.thought)
-            .map((p) => p.text as string)
-            .join("");
-
-          if (text) {
-            sawText = true;
-            resetStall();
-            send({ type: "delta", text });
+          if (event.type === "message_start") {
+            readUsage(event.message.usage);
+          } else if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
+            if (event.delta.text) {
+              sawText = true;
+              resetStall();
+              send({ type: "delta", text: event.delta.text });
+            }
+          } else if (event.type === "message_delta") {
+            if (event.delta.stop_reason) stopReason = event.delta.stop_reason;
+            readUsage(event.usage);
           }
         }
 
-        if (stalled) {
-          send({
-            type: "error",
-            code: "TIMEOUT",
-            message: "The model stopped responding partway through.",
-            retryable: true,
-          });
-        } else if (!sawText && finishReason === "SAFETY") {
+        if (stopReason === "refusal") {
           send({
             type: "error",
             code: "BLOCKED",
@@ -244,13 +180,22 @@ function toClientStream(
             retryable: true,
           });
         } else {
-          send({ type: "done", finishReason, usage });
+          send({ type: "done", finishReason: stopReason, usage });
         }
 
-        if (usage) onUsage(usage);
-        console.log("[chat] completed", { requestId, finishReason, usage, sawText });
+        console.log("[chat] completed", { requestId, stopReason, usage, sawText });
       } catch (error) {
         if (closed) return; // The visitor left; the aborted upstream read is expected.
+        if (stalled) {
+          console.error("[chat] stream stalled", { requestId });
+          send({
+            type: "error",
+            code: "TIMEOUT",
+            message: "The model stopped responding partway through.",
+            retryable: true,
+          });
+          return;
+        }
         console.error("[chat] stream failed", { requestId, error });
         send({
           type: "error",
@@ -321,8 +266,7 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   // Rate limit before reading the body, so a refused client costs no parsing.
-  const client = clientKey(request);
-  const limit = await checkRateLimit(client);
+  const limit = await checkRateLimit(clientKey(request));
   if (!limit.ok) {
     return errorResponse(429, "RATE_LIMITED", "Too many messages. Give it a moment.", {
       retryable: true,
@@ -347,99 +291,65 @@ export async function POST(request: Request): Promise<Response> {
     return errorResponse(400, "BAD_REQUEST", validated);
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
-    console.error("[chat] GEMINI_API_KEY is not set", { requestId });
-    return errorResponse(
-      500,
-      "CONFIG",
-      "The assistant is not configured. This has been logged."
-    );
+    console.error("[chat] ANTHROPIC_API_KEY is not set", { requestId });
+    return errorResponse(500, "CONFIG", "The assistant is not configured. This has been logged.");
   }
-
-  const payload = buildPayload(validated.message, validated.conversationHistory);
-  const textChars = promptTextChars(validated.message, validated.conversationHistory);
-  const floorChars = systemTextChars();
-
-  // Refuse here, instantly and with an exact wait, when the request cannot fit
-  // in this minute's free-tier budget. Calling Google anyway would only buy the
-  // visitor a slower 429.
-  const admission = admit(textChars, client, floorChars);
-  if (!admission.ok) {
-    console.log("[chat] held back by quota ledger", { requestId, ...admission });
-    return quotaResponse(admission.scope, admission.retryAfterMs);
-  }
-  // One per attempt. A retry resends the full prompt, so it has to fit in the
-  // minute's budget too, and it is only made when it does.
-  const reservations = [admission.reservation];
-  const beforeRetry = () => {
-    const retry = admit(textChars, client, floorChars);
-    if (retry.ok) reservations.push(retry.reservation);
-    return retry.ok;
-  };
 
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  // Aborted when the visitor stops reading the answer, so the upstream read stops too.
-  const streamAbort = new AbortController();
-  const signal = AbortSignal.any([request.signal, timeout, streamAbort.signal]);
+  // Aborts the upstream call if the visitor leaves or the deadline passes
+  // before the stream opens. Once it is open, toClientStream aborts it itself.
+  const signal = AbortSignal.any([request.signal, timeout]);
 
-  let upstream: Response;
+  let upstream: ClaudeStream;
   try {
-    upstream = await fetchGeminiStream(payload, { signal, apiKey, requestId, beforeRetry });
+    upstream = await openClaudeStream(
+      apiKey,
+      buildParams(validated.message, validated.conversationHistory),
+      signal
+    );
   } catch (error) {
-    if (error instanceof UpstreamError) {
-      if (error.status === 429) {
-        // Refused outright, so nothing was counted. Every other failure keeps
-        // its reservations: a 500, a hang or a visitor leaving may still have
-        // been charged against the minute by Google.
-        reservations.forEach(release);
-        const { retryAfterMs, scope } = noteUpstream429(
-          error.quota ?? { scope: "per-minute", metric: "unknown" }
-        );
-        return quotaResponse(scope, retryAfterMs, error.detail);
-      }
-      if (error.status === 503 || error.status === 500 || error.status === 504) {
-        reservations.forEach(unattribute);
-        return errorResponse(
-          503,
-          "UPSTREAM_UNAVAILABLE",
-          "The AI model is overloaded. Try again in a moment.",
-          { retryable: true, detail: error.detail }
-        );
-      }
-      return errorResponse(
-        502,
-        "UPSTREAM_ERROR",
-        "The assistant is misconfigured. This has been logged.",
-        { detail: error.detail }
-      );
-    }
+    const failure = classifyUpstreamError(error);
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error("[chat] upstream refused", { requestId, failure, detail });
 
-    if (timeout.aborted || error instanceof FirstByteTimeoutError) {
-      reservations.forEach(unattribute);
-      console.error("[chat] upstream timed out", { requestId, firstByte: error instanceof FirstByteTimeoutError });
-      return errorResponse(504, "TIMEOUT", "The assistant took too long to respond.", {
-        retryable: true,
-      });
+    switch (failure?.kind) {
+      case "rate-limited":
+        return errorResponse(429, "UPSTREAM_RATE_LIMITED", "The AI service hit its rate limit.", {
+          retryable: true,
+          retryAfterMs: failure.retryAfterMs,
+          detail,
+        });
+      case "budget":
+        // Not retryable in any useful sense: the spend limit or credit will not
+        // clear for days. No retryAfterMs, so the UI shows a plain message
+        // instead of a countdown.
+        return errorResponse(429, "UPSTREAM_QUOTA_EXHAUSTED", "The assistant's usage limit has been reached.", {
+          detail,
+        });
+      case "unavailable":
+        return errorResponse(503, "UPSTREAM_UNAVAILABLE", "The AI model is overloaded. Try again in a moment.", {
+          retryable: true,
+          detail,
+        });
+      case "timeout":
+        return errorResponse(504, "TIMEOUT", "The assistant took too long to respond.", { retryable: true });
+      case "aborted":
+        if (request.signal.aborted) return new Response(null, { status: 499 });
+        return errorResponse(504, "TIMEOUT", "The assistant took too long to respond.", { retryable: true });
+      case "misconfigured":
+        return errorResponse(502, "UPSTREAM_ERROR", "The assistant is misconfigured. This has been logged.", {
+          detail,
+        });
+      default:
+        return errorResponse(500, "UNKNOWN", "Something went wrong reaching the assistant.", {
+          retryable: true,
+        });
     }
-    if (request.signal.aborted) {
-      return new Response(null, { status: 499 });
-    }
-
-    console.error("[chat] unexpected failure", { requestId, error });
-    return errorResponse(500, "UNKNOWN", "Something went wrong reaching the assistant.", {
-      retryable: true,
-    });
   }
 
-  const stream = toClientStream(
-    upstream.body as ReadableStream<Uint8Array>,
-    requestId,
-    (usage) => settle(reservations[reservations.length - 1], usage.input, textChars),
-    () => streamAbort.abort()
-  );
-
-  return new Response(stream, {
+  return new Response(toClientStream(upstream, requestId), {
     status: 200,
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",

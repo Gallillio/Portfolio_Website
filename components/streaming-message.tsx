@@ -24,9 +24,9 @@ interface StreamingMessageProps {
   onGrow?: () => void
 }
 
-// Gemini emits large multi-sentence chunks and gives no way to shrink them, so
-// arrival is decoupled from display: text lands in a buffer and is drawn at a
-// controlled rate. Without this, one chunk = one jarring visual jump.
+// Arrival is decoupled from display: text lands in a buffer and is drawn at a
+// controlled rate, so the pace reads the same whatever size the model's chunks
+// are. Without this, one large chunk = one jarring visual jump.
 const BASE_CHARS_PER_SEC = 200
 const MAX_CHARS_PER_SEC = 3000
 // How hard to hurry when text is queued. Tuned by simulating the loop at 60fps:
@@ -37,7 +37,7 @@ const CATCHUP = 2
 // throttled (backgrounded, or an unfocused window in some browsers). Draw the
 // rest immediately rather than leave finish() pending and the input locked.
 const FRAME_STALL_MS = 1000
-/** Healthy first words arrived in 1.3–10.5s in testing; past this, explain the wait. */
+/** Claude's first word normally arrives within a few seconds; past this, explain the wait. */
 const SLOW_HINT_MS = 7000
 
 /**
@@ -219,8 +219,8 @@ const StreamingMessage = React.forwardRef<StreamingMessageRef, StreamingMessageP
       },
     }))
 
-    // Google's free endpoint can take 10s or more to send its first word. Past
-    // a normal wait, say so, so silence doesn't read as a broken chat.
+    // Past a normal wait for the first word, say so, so silence doesn't read
+    // as a broken chat.
     const waiting = active && text === ""
     const [slow, setSlow] = useState(false)
     useEffect(() => {
@@ -245,7 +245,7 @@ const StreamingMessage = React.forwardRef<StreamingMessageRef, StreamingMessageP
         </div>
         {waiting && slow && (
           <div className="mt-2 text-sm text-gray-500" role="status">
-            The free Gemini API is slow right now. Still waiting for an answer...
+            The assistant is taking longer than usual. Still waiting for an answer...
           </div>
         )}
       </div>

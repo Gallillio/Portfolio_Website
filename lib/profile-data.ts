@@ -222,7 +222,7 @@ export const freelanceProjects: FreelanceProject[] = [
       "Lango, a language-learning app for iOS, Android and iPad, in pre-launch.",
       "Learners read stories where about 90% of the words are ones they know and save the rest; a lesson path builds its exercises from their word bank. Offline-first on SQLite with a sync layer to Supabase, seven languages to learn and an Arabic right-to-left UI.",
     ].join("\n"),
-    technologies: ["React Native", "Expo", "TypeScript", "Supabase", "SQLite", "Python", "FastAPI", "Google Gemini", "Fly.io"],
+    technologies: ["React Native", "Expo", "TypeScript", "Supabase", "SQLite", "Python", "FastAPI", "Anthropic Claude", "Fly.io"],
     period: "Aug. 2025 - Present",
     demo_available: false,
     code_available: false,

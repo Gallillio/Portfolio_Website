@@ -15,21 +15,20 @@ export interface DisplayMessage {
 }
 
 const DISPLAY: Record<ChatErrorCode, DisplayMessage> = {
-  // The three limit codes normally carry retryAfterMs and are drawn by
+  // The two rate-limit codes normally carry retryAfterMs and are drawn by
   // components/chat-quota-notice.tsx with a live countdown. These lines are the
   // fallback for a response that lost the wait time; keep the wording in step.
   //
-  // Google's per-minute limit (RPM/TPM). Clears within about a minute, so do NOT
-  // tell the visitor to come back later — they'd leave when a retry would work.
-  // Name the quota explicitly: otherwise this reads as the site being broken.
+  // Anthropic's rate limit. Clears within about a minute, so do NOT tell the
+  // visitor to come back later: they'd leave when a retry would work.
   UPSTREAM_RATE_LIMITED: {
-    text: "Sorry, this chat runs on Google's free Gemini API, which only allows a few messages per minute across everyone visiting the site, and that limit has just been reached. Give it a minute and ask again.",
+    text: "Sorry, the chat is getting more questions than it can answer right now. Give it a minute and ask again.",
     tone: "assistant",
   },
-  // Google's per-day cap (RPD), which resets at midnight Pacific. This one
-  // genuinely is "come back later".
+  // The Console workspace's spend limit, or the API credit, is used up. It
+  // will not clear within a visit, so point at the rest of the site.
   UPSTREAM_QUOTA_EXHAUSTED: {
-    text: "Sorry, this chat runs on Google's free Gemini API, and today's message allowance has been used up. It resets at midnight Pacific time. The rest of the site works as usual: try 'projects', 'experience' or 'about'.",
+    text: "Sorry, the chat has reached its usage limit for now. The rest of the site works as usual: try 'projects', 'experience' or 'about'.",
     tone: "assistant",
   },
   // Our own per-IP limiter: this one IS the visitor, so nudge them gently.
@@ -41,10 +40,10 @@ const DISPLAY: Record<ChatErrorCode, DisplayMessage> = {
     text: "My brain is a little overloaded at the moment. Give it a moment and ask me again — or have a look around 'projects' while I catch up.",
     tone: "assistant",
   },
-  // Most often Google's free endpoint sending nothing at all for 15 seconds
-  // (the route's first-byte timeout), so don't word it as a half-finished answer.
+  // Most often no response at all within the route's first-byte timeout, so
+  // don't word it as a half-finished answer.
   TIMEOUT: {
-    text: "Sorry, the free Gemini API this chat runs on didn't answer in time. That happens now and then; ask again and it usually goes through.",
+    text: "Sorry, that took too long to answer. Ask again and it usually goes through.",
     tone: "assistant",
   },
   CONFIG: {

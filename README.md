@@ -72,7 +72,7 @@ To run this project locally, follow these steps:
 
    | Variable | Required | Purpose |
    | --- | --- | --- |
-   | `GEMINI_API_KEY` | Yes, for the `chat` command | Google Generative Language API key powering the terminal's AI assistant. Get one from [Google AI Studio](https://aistudio.google.com/apikey). |
+   | `ANTHROPIC_API_KEY` | Yes, for the `chat` command | Claude API key powering the terminal's AI assistant (Claude Haiku 5.5). Create one in the [Claude Console](https://platform.claude.com/settings/keys), ideally in its own workspace with a monthly spend limit. |
 
    The rest of the site works without it; only the AI chat needs the key.
 

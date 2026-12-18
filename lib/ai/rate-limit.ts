@@ -2,8 +2,8 @@
 //
 // TRADEOFF, stated plainly: module state is per serverless instance. With N warm
 // lambdas the effective limit is N x LIMIT, and a cold start resets the counter.
-// For a personal portfolio whose worst case is burning a free-tier quota that is
-// an acceptable trade; swapping in Upstash Redis later means replacing the body
+// For a personal portfolio that is an acceptable trade: what caps the spend is
+// the Anthropic Console workspace's monthly spend limit, not this counter; swapping in Upstash Redis later means replacing the body
 // of checkRateLimit() and nothing else — which is why this is async today.
 
 interface Window {

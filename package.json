@@ -10,6 +10,7 @@
     "images:meta": "node scripts/generate-image-meta.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "1.17.0",
     "@formspree/react": "^3.0.0",
     "@radix-ui/react-progress": "^1.1.2",
     "@radix-ui/react-slot": "^1.1.2",
